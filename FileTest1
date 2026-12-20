@@ -1,0 +1,424 @@
+local SERVER_SRC = [==[
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+
+local sys = Instance.new("Folder"); sys.Name="LobbySystem"; sys.Parent=ReplicatedStorage
+local function remote(n) local r=Instance.new("RemoteEvent"); r.Name=n; r.Parent=sys; return r end
+local OpenCreateUI  = remote("OpenCreateUI")
+local RequestCreate = remote("RequestCreate")
+local RequestLeave  = remote("RequestLeave")
+local Notify        = remote("Notify")
+local StateChanged  = remote("StateChanged")
+
+local PAD_COUNT = 3
+local lobbies, playerPad, pads = {}, {}, {}
+local touchCooldown = {}
+local YELLOW = Color3.fromRGB(255,221,0)
+local GOLD   = Color3.fromRGB(190,158,80)
+
+local function memberNames(info)
+	local t={}; for _,p in ipairs(info.members) do table.insert(t,p.Name) end; return t
+end
+local function updateBoard(padId)
+	local pad, info = pads[padId], lobbies[padId]
+	if not info then
+		pad.status.Text = "Empty - step in to create"
+		pad.status.TextColor3 = Color3.fromRGB(255,235,140)
+	else
+		local lock = info.friendsOnly and "Friends only" or "Open"
+		local extra = (#info.members < info.size) and "\nStep in to join" or ""
+		pad.status.Text = ("%s's lobby\n%d/%d  -  %s%s"):format(info.host.Name,#info.members,info.size,lock,extra)
+		pad.status.TextColor3 = Color3.fromRGB(255,230,180)
+	end
+end
+local function sendState(plr)
+	local padId = playerPad[plr]
+	if not padId then StateChanged:FireClient(plr,{inLobby=false}); return end
+	local info = lobbies[padId]
+	StateChanged:FireClient(plr,{inLobby=true,padId=padId,size=info.size,
+		friendsOnly=info.friendsOnly,isHost=(info.host==plr),members=memberNames(info)})
+end
+local function refreshLobby(padId)
+	updateBoard(padId)
+	local info = lobbies[padId]
+	if info then for _,p in ipairs(info.members) do sendState(p) end end
+end
+local function createLobby(plr,padId,size,friendsOnly)
+	if type(padId)~="number" or not pads[padId] then return end
+	if lobbies[padId] then Notify:FireClient(plr,"That pad is taken."); return end
+	if playerPad[plr] then Notify:FireClient(plr,"Leave your current lobby first."); return end
+	size = math.clamp(math.floor(tonumber(size) or 1),1,4)
+	lobbies[padId]={host=plr,members={plr},size=size,friendsOnly=friendsOnly and true or false}
+	playerPad[plr]=padId; refreshLobby(padId); Notify:FireClient(plr,"Lobby created.")
+end
+local function joinLobby(plr,padId)
+	local info = lobbies[padId]; if not info then return end
+	if playerPad[plr] then
+		if playerPad[plr]~=padId then Notify:FireClient(plr,"Leave your current lobby first.") end; return
+	end
+	if #info.members>=info.size then Notify:FireClient(plr,"That lobby is full."); return end
+	if info.friendsOnly and info.host~=plr then
+		local ok,f = pcall(function() return plr:IsFriendsWith(info.host.UserId) end)
+		if not ok or not f then Notify:FireClient(plr,"That lobby is friends only."); return end
+	end
+	table.insert(info.members,plr); playerPad[plr]=padId; refreshLobby(padId)
+	Notify:FireClient(plr,"Joined "..info.host.Name.."'s lobby.")
+end
+local function leaveLobby(plr)
+	local padId = playerPad[plr]; if not padId then return end
+	local info = lobbies[padId]; playerPad[plr]=nil
+	if info and info.host==plr then
+		local others={}; for _,p in ipairs(info.members) do if p~=plr then table.insert(others,p) end end
+		lobbies[padId]=nil
+		for _,p in ipairs(others) do playerPad[p]=nil; Notify:FireClient(p,"The host closed the lobby."); sendState(p) end
+		updateBoard(padId)
+	elseif info then
+		for i,p in ipairs(info.members) do if p==plr then table.remove(info.members,i) break end end
+		refreshLobby(padId)
+	end
+	sendState(plr)
+end
+local function onStep(i,hit)
+	local char = hit and hit.Parent
+	local plr = char and Players:GetPlayerFromCharacter(char)
+	if not plr then return end
+	local now = os.clock()
+	if touchCooldown[plr] and now - touchCooldown[plr] < 2 then return end
+	touchCooldown[plr] = now
+	if lobbies[i] then
+		if playerPad[plr]==i then return end
+		joinLobby(plr,i)
+	elseif not playerPad[plr] then
+		OpenCreateUI:FireClient(plr,i)
+	else
+		Notify:FireClient(plr,"Leave your current lobby first.")
+	end
+end
+
+-- ===== clear defaults =====
+for _,d in ipairs(workspace:GetDescendants()) do if d:IsA("SpawnLocation") then d:Destroy() end end
+local bpart=workspace:FindFirstChild("Baseplate"); if bpart then bpart:Destroy() end
+local oldRoom=workspace:FindFirstChild("GrandLobby"); if oldRoom then oldRoom:Destroy() end
+for _,n in ipairs({"LobbyFX_Atmo","LobbyFX_Bloom","LobbyFX_CC","LobbyFX_Sun"}) do
+	local e=Lighting:FindFirstChild(n); if e then e:Destroy() end
+end
+
+-- ===== lighting (comfortable) =====
+pcall(function() Lighting.Technology = Enum.Technology.Future end)
+Lighting.Brightness=1
+Lighting.Ambient=Color3.fromRGB(72,74,86)
+Lighting.OutdoorAmbient=Color3.fromRGB(56,58,72)
+Lighting.ExposureCompensation=-0.25
+Lighting.GlobalShadows=true
+Lighting.ClockTime=15
+local atmo=Instance.new("Atmosphere"); atmo.Name="LobbyFX_Atmo"
+atmo.Density=0.3; atmo.Haze=1.2; atmo.Color=Color3.fromRGB(199,207,229)
+atmo.Decay=Color3.fromRGB(106,112,125); atmo.Glare=0; atmo.Parent=Lighting
+local bloom=Instance.new("BloomEffect"); bloom.Name="LobbyFX_Bloom"
+bloom.Intensity=0.3; bloom.Size=20; bloom.Threshold=1.3; bloom.Parent=Lighting
+local cc=Instance.new("ColorCorrectionEffect"); cc.Name="LobbyFX_CC"
+cc.Saturation=0.06; cc.Contrast=0.08; cc.Brightness=-0.02; cc.TintColor=Color3.fromRGB(255,249,242); cc.Parent=Lighting
+local sunr=Instance.new("SunRaysEffect"); sunr.Name="LobbyFX_Sun"; sunr.Intensity=0.03; sunr.Spread=0.4; sunr.Parent=Lighting
+
+-- ===== room =====
+local RX,RZ,H = 80,70,32
+local room=Instance.new("Model"); room.Name="GrandLobby"; room.Parent=workspace
+local function nb(size,pos,color,mat,parent)
+	local p=Instance.new("Part"); p.Anchored=true; p.Size=size; p.Position=pos
+	p.Color=color; p.Material=mat or Enum.Material.SmoothPlastic
+	p.TopSurface=Enum.SurfaceType.Smooth; p.BottomSurface=Enum.SurfaceType.Smooth
+	p.Parent=parent or room; return p
+end
+local function ring(y,ax,az,color,mat,th,hgt)
+	nb(Vector3.new(ax*2,hgt,th),Vector3.new(0,y,az),color,mat).CanCollide=false
+	nb(Vector3.new(ax*2,hgt,th),Vector3.new(0,y,-az),color,mat).CanCollide=false
+	nb(Vector3.new(th,hgt,az*2),Vector3.new(ax,y,0),color,mat).CanCollide=false
+	nb(Vector3.new(th,hgt,az*2),Vector3.new(-ax,y,0),color,mat).CanCollide=false
+end
+
+local floor=nb(Vector3.new(RX*2,2,RZ*2),Vector3.new(0,-1,0),Color3.fromRGB(214,212,205),Enum.Material.Marble)
+floor.Reflectance=0.04
+nb(Vector3.new(18,0.12,RZ*2),Vector3.new(0,0.06,-6),Color3.fromRGB(38,50,92),Enum.Material.Fabric).CanCollide=false
+ring(0.1,54,48,GOLD,Enum.Material.Neon,0.5,0.2)
+local wallc=Color3.fromRGB(40,43,56)
+nb(Vector3.new(RX*2,H,2),Vector3.new(0,H/2,RZ),wallc,Enum.Material.Concrete)
+nb(Vector3.new(RX*2,H,2),Vector3.new(0,H/2,-RZ),wallc,Enum.Material.Concrete)
+nb(Vector3.new(2,H,RZ*2),Vector3.new(RX,H/2,0),wallc,Enum.Material.Concrete)
+nb(Vector3.new(2,H,RZ*2),Vector3.new(-RX,H/2,0),wallc,Enum.Material.Concrete)
+ring(4,RX-2,RZ-2,Color3.fromRGB(30,32,42),Enum.Material.Slate,1.2,8)
+ring(H-3,RX-2.5,RZ-2.5,GOLD,Enum.Material.Neon,0.6,0.8)
+ring(0.6,RX-2.5,RZ-2.5,Color3.fromRGB(70,120,210),Enum.Material.Neon,0.4,0.5)
+nb(Vector3.new(RX*2,2,RZ*2),Vector3.new(0,H+1,0),Color3.fromRGB(32,34,42),Enum.Material.Concrete)
+local sky=nb(Vector3.new(70,1,46),Vector3.new(0,H-0.4,0),Color3.fromRGB(176,182,196),Enum.Material.Neon); sky.CanCollide=false
+ring(H-0.6,36,24,GOLD,Enum.Material.Neon,0.6,1)
+for _,sp in ipairs({{-18,0},{18,0},{0,14},{0,-14}}) do
+	local l=Instance.new("PointLight"); l.Range=45; l.Brightness=0.5; l.Color=Color3.fromRGB(255,250,235)
+	l.Parent=nb(Vector3.new(2,1,2),Vector3.new(sp[1],H-1,sp[2]),Color3.fromRGB(176,182,196),Enum.Material.Neon)
+end
+for _,cx in ipairs({-62,62}) do
+	for _,cz in ipairs({-48,-18,12,42}) do
+		nb(Vector3.new(6,H,6),Vector3.new(cx,H/2,cz),Color3.fromRGB(224,222,214),Enum.Material.Marble)
+		nb(Vector3.new(7,1,7),Vector3.new(cx,2.5,cz),GOLD,Enum.Material.Neon).CanCollide=false
+		nb(Vector3.new(7,1,7),Vector3.new(cx,H-3,cz),GOLD,Enum.Material.Neon).CanCollide=false
+	end
+end
+for _,px in ipairs({-40,40}) do
+	for _,pz in ipairs({-42,-14,14,46}) do
+		nb(Vector3.new(0.3,6,0.3),Vector3.new(px,H-4,pz),Color3.fromRGB(30,30,36),Enum.Material.Metal).CanCollide=false
+		local orb=nb(Vector3.new(2.2,2.2,2.2),Vector3.new(px,H-7.5,pz),Color3.fromRGB(240,222,180),Enum.Material.Neon)
+		orb.Shape=Enum.PartType.Ball; orb.CanCollide=false
+		local l=Instance.new("PointLight"); l.Range=16; l.Brightness=0.5; l.Color=Color3.fromRGB(255,228,180); l.Parent=orb
+	end
+end
+nb(Vector3.new(42,5,8),Vector3.new(0,2.5,58),Color3.fromRGB(46,40,36),Enum.Material.WoodPlanks)
+nb(Vector3.new(44,0.5,9),Vector3.new(0,5.3,58),Color3.fromRGB(224,220,212),Enum.Material.Marble).Reflectance=0.05
+nb(Vector3.new(40,3,0.4),Vector3.new(0,2.6,53.9),GOLD,Enum.Material.Neon).CanCollide=false
+local function planter(x,z)
+	nb(Vector3.new(7,3,7),Vector3.new(x,1.5,z),Color3.fromRGB(44,46,58),Enum.Material.Slate)
+	nb(Vector3.new(7.4,0.6,7.4),Vector3.new(x,3,z),GOLD,Enum.Material.Neon).CanCollide=false
+	local function leaf(dx,dy,dz,s)
+		local b=nb(Vector3.new(s,s,s),Vector3.new(x+dx,3+dy,z+dz),Color3.fromRGB(58,120,66),Enum.Material.Grass)
+		b.Shape=Enum.PartType.Ball; b.CanCollide=false
+	end
+	leaf(0,2.5,0,6); leaf(1.6,1.6,0.6,4); leaf(-1.4,1.8,-1,4); leaf(0.5,1.4,-1.6,3.5)
+end
+planter(-70,60); planter(70,60); planter(-70,-60); planter(70,-60); planter(-14,-58); planter(14,-58)
+for _,ax in ipairs({-18,18}) do
+	nb(Vector3.new(4,26,4),Vector3.new(ax,13,-32),Color3.fromRGB(224,222,214),Enum.Material.Marble)
+	nb(Vector3.new(5,1,5),Vector3.new(ax,25,-32),GOLD,Enum.Material.Neon).CanCollide=false
+end
+nb(Vector3.new(44,4,4),Vector3.new(0,26,-32),Color3.fromRGB(224,222,214),Enum.Material.Marble)
+nb(Vector3.new(40,0.6,3),Vector3.new(0,24,-32),GOLD,Enum.Material.Neon).CanCollide=false
+for _,bx in ipairs({-72,72}) do
+	for _,bz in ipairs({-25,25}) do
+		nb(Vector3.new(4,2,12),Vector3.new(bx,1,bz),Color3.fromRGB(44,40,36),Enum.Material.WoodPlanks)
+		nb(Vector3.new(4,0.6,12),Vector3.new(bx,2.3,bz),Color3.fromRGB(38,50,92),Enum.Material.Fabric)
+	end
+end
+local spawn=Instance.new("SpawnLocation")
+spawn.Name="LobbySpawn"; spawn.Size=Vector3.new(14,1,14); spawn.Position=Vector3.new(0,0.5,-56)
+spawn.Anchored=true; spawn.Color=Color3.fromRGB(38,50,92); spawn.Material=Enum.Material.Marble
+spawn.TopSurface=Enum.SurfaceType.Smooth; spawn.Duration=0; spawn.Parent=room
+nb(Vector3.new(16,0.3,16),Vector3.new(0,0.2,-56),GOLD,Enum.Material.Neon).CanCollide=false
+
+-- ===== three glowing yellow step-on pads =====
+local PAD_XS,PAD_Z,OUT_S = {-34,0,34},20,14
+local function buildPad(i)
+	local cx=PAD_XS[i]
+	nb(Vector3.new(OUT_S+8,0.6,OUT_S+8),Vector3.new(cx,0.3,PAD_Z),Color3.fromRGB(34,36,46),Enum.Material.Slate)
+	nb(Vector3.new(OUT_S+8.4,0.3,OUT_S+8.4),Vector3.new(cx,0.65,PAD_Z),GOLD,Enum.Material.Neon).CanCollide=false
+	local th,h,y=0.6,1,0.9
+	local function bar(sz,px,pz) nb(sz,Vector3.new(px,y,pz),YELLOW,Enum.Material.Neon).CanCollide=false end
+	bar(Vector3.new(OUT_S,h,th),cx,PAD_Z-OUT_S/2)
+	bar(Vector3.new(OUT_S,h,th),cx,PAD_Z+OUT_S/2)
+	bar(Vector3.new(th,h,OUT_S),cx-OUT_S/2,PAD_Z)
+	bar(Vector3.new(th,h,OUT_S),cx+OUT_S/2,PAD_Z)
+	local beam=nb(Vector3.new(26,11,11),Vector3.new(cx,14,PAD_Z),YELLOW,Enum.Material.Neon)
+	beam.Shape=Enum.PartType.Cylinder; beam.Orientation=Vector3.new(0,0,90)
+	beam.Transparency=0.92; beam.CanCollide=false; beam.CastShadow=false
+	local fix=nb(Vector3.new(4,1,4),Vector3.new(cx,H-2,PAD_Z),Color3.fromRGB(230,222,195),Enum.Material.Neon); fix.CanCollide=false
+	local spl=Instance.new("SpotLight"); spl.Face=Enum.NormalId.Bottom; spl.Angle=50; spl.Range=26
+	spl.Brightness=1; spl.Color=Color3.fromRGB(255,244,214); spl.Parent=fix
+	local center=nb(Vector3.new(OUT_S,6,OUT_S),Vector3.new(cx,3,PAD_Z),YELLOW,Enum.Material.SmoothPlastic)
+	center.Transparency=1; center.CanCollide=false
+	local glow=Instance.new("PointLight"); glow.Color=YELLOW; glow.Range=12; glow.Brightness=1; glow.Parent=center
+	local board=Instance.new("BillboardGui")
+	board.Size=UDim2.new(0,240,0,96); board.StudsOffset=Vector3.new(0,6,0); board.AlwaysOnTop=true; board.Parent=center
+	local frame=Instance.new("Frame"); frame.Size=UDim2.fromScale(1,1)
+	frame.BackgroundColor3=Color3.fromRGB(22,23,30); frame.BackgroundTransparency=0.1; frame.Parent=board
+	Instance.new("UICorner",frame).CornerRadius=UDim.new(0,14)
+	local sstr=Instance.new("UIStroke"); sstr.Color=GOLD; sstr.Thickness=2; sstr.Parent=frame
+	local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,-10,0,30); title.Position=UDim2.new(0,5,0,5)
+	title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.TextScaled=true
+	title.TextColor3=YELLOW; title.Text="Lobby "..i; title.Parent=frame
+	local status=Instance.new("TextLabel"); status.Size=UDim2.new(1,-10,1,-38); status.Position=UDim2.new(0,5,0,34)
+	status.BackgroundTransparency=1; status.Font=Enum.Font.Gotham; status.TextScaled=true
+	status.Text="Empty - step in to create"; status.TextColor3=Color3.fromRGB(255,235,140); status.Parent=frame
+	pads[i]={part=center,status=status}
+	center.Touched:Connect(function(hit) onStep(i,hit) end)
+end
+for i=1,PAD_COUNT do buildPad(i) end
+
+RequestCreate.OnServerEvent:Connect(createLobby)
+RequestLeave.OnServerEvent:Connect(leaveLobby)
+Players.PlayerRemoving:Connect(function(plr) touchCooldown[plr]=nil; leaveLobby(plr) end)
+print("[LobbySystem] lobby built.")
+]==]
+
+local CLIENT_SRC = [==[
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local player = Players.LocalPlayer
+local sys = ReplicatedStorage:WaitForChild("LobbySystem")
+local OpenCreateUI  = sys:WaitForChild("OpenCreateUI")
+local RequestCreate = sys:WaitForChild("RequestCreate")
+local RequestLeave  = sys:WaitForChild("RequestLeave")
+local Notify        = sys:WaitForChild("Notify")
+local StateChanged  = sys:WaitForChild("StateChanged")
+
+local GOLD=Color3.fromRGB(205,170,85)
+local TI=TweenInfo.new(0.16,Enum.EasingStyle.Quad,Enum.EasingDirection.Out)
+local function mk(cls,props,parent)
+	local o=Instance.new(cls)
+	for k,v in pairs(props) do o[k]=v end
+	if parent then o.Parent=parent end
+	return o
+end
+local function corner(o,r) mk("UICorner",{CornerRadius=UDim.new(0,r)},o) end
+local function stroke(o,c,t) return mk("UIStroke",{Color=c,Thickness=t},o) end
+local function grad(o,c1,c2,rot) mk("UIGradient",{Color=ColorSequence.new(c1,c2),Rotation=rot or 90},o) end
+local function tw(o,goal,ti) TweenService:Create(o,ti or TI,goal):Play() end
+
+local gui=mk("ScreenGui",{Name="LobbyUI",ResetOnSpawn=false,IgnoreGuiInset=true,ZIndexBehavior=Enum.ZIndexBehavior.Sibling},player:WaitForChild("PlayerGui"))
+
+-- toast
+local toast=mk("TextLabel",{Size=UDim2.new(0,340,0,46),Position=UDim2.new(0.5,-170,0,-60),
+	BackgroundColor3=Color3.fromRGB(32,34,46),TextColor3=Color3.fromRGB(255,245,215),
+	Font=Enum.Font.GothamBold,TextSize=18,Text="",Visible=false},gui)
+corner(toast,14); stroke(toast,GOLD,1.5); grad(toast,Color3.fromRGB(44,46,62),Color3.fromRGB(26,27,38))
+local tk=0
+Notify.OnClientEvent:Connect(function(msg)
+	tk+=1; local me=tk; toast.Text=msg; toast.Visible=true
+	toast.Position=UDim2.new(0.5,-170,0,-60)
+	tw(toast,{Position=UDim2.new(0.5,-170,0,24)},TweenInfo.new(0.35,Enum.EasingStyle.Back,Enum.EasingDirection.Out))
+	task.delay(2.6,function()
+		if tk==me then
+			tw(toast,{Position=UDim2.new(0.5,-170,0,-60)},TweenInfo.new(0.3))
+			task.delay(0.3,function() if tk==me then toast.Visible=false end end)
+		end
+	end)
+end)
+
+-- create panel
+local selectedSize,friendsOnly,currentPad=1,false,nil
+local shadow=mk("Frame",{Size=UDim2.new(0,380,0,352),AnchorPoint=Vector2.new(0.5,0.5),
+	Position=UDim2.new(0.5,0,0.5,0),BackgroundColor3=Color3.fromRGB(0,0,0),BackgroundTransparency=0.5,Visible=false},gui)
+corner(shadow,26)
+local panel=mk("Frame",{Size=UDim2.new(0,360,0,330),AnchorPoint=Vector2.new(0.5,0.5),
+	Position=UDim2.new(0.5,0,0.5,0),BackgroundColor3=Color3.fromRGB(32,34,46),Visible=false},gui)
+corner(panel,20); stroke(panel,GOLD,2); grad(panel,Color3.fromRGB(44,47,64),Color3.fromRGB(24,25,34))
+local uiscale=mk("UIScale",{Scale=1},panel)
+
+local header=mk("TextLabel",{Size=UDim2.new(1,-40,0,40),Position=UDim2.new(0,20,0,14),
+	BackgroundTransparency=1,Font=Enum.Font.GothamBlack,TextSize=24,TextXAlignment=Enum.TextXAlignment.Left,
+	TextColor3=Color3.fromRGB(255,255,255),Text="Create Lobby"},panel)
+local closeBtn=mk("TextButton",{Size=UDim2.new(0,30,0,30),Position=UDim2.new(1,-40,0,18),
+	BackgroundColor3=Color3.fromRGB(60,62,78),Font=Enum.Font.GothamBold,TextSize=18,
+	TextColor3=Color3.fromRGB(255,255,255),Text="X",AutoButtonColor=false},panel)
+corner(closeBtn,15)
+
+mk("TextLabel",{Size=UDim2.new(1,-40,0,18),Position=UDim2.new(0,20,0,62),BackgroundTransparency=1,
+	Font=Enum.Font.GothamBold,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left,
+	TextColor3=Color3.fromRGB(165,170,190),Text="PLAYERS"},panel)
+
+local sizeButtons,sizeStrokes={},{}
+local refreshSizeButtons
+for n=1,4 do
+	local b=mk("TextButton",{Size=UDim2.new(0,74,0,56),Position=UDim2.new(0,20+(n-1)*82,0,86),
+		BackgroundColor3=Color3.fromRGB(52,54,70),Font=Enum.Font.GothamBlack,TextSize=24,
+		TextColor3=Color3.fromRGB(190,195,210),Text=tostring(n),AutoButtonColor=false},panel)
+	corner(b,14); local st=stroke(b,GOLD,2); st.Enabled=false
+	sizeButtons[n]=b; sizeStrokes[n]=st
+	b.Activated:Connect(function() selectedSize=n; refreshSizeButtons() end)
+	b.MouseEnter:Connect(function() if n~=selectedSize then tw(b,{BackgroundColor3=Color3.fromRGB(66,68,88)}) end end)
+	b.MouseLeave:Connect(function() if n~=selectedSize then tw(b,{BackgroundColor3=Color3.fromRGB(52,54,70)}) end end)
+end
+refreshSizeButtons=function()
+	for n,b in pairs(sizeButtons) do
+		local on=(n==selectedSize)
+		tw(b,{BackgroundColor3=on and Color3.fromRGB(84,150,255) or Color3.fromRGB(52,54,70)})
+		sizeStrokes[n].Enabled=on
+		b.TextColor3=on and Color3.fromRGB(255,255,255) or Color3.fromRGB(190,195,210)
+	end
+end
+
+local fRow=mk("TextButton",{Size=UDim2.new(1,-40,0,50),Position=UDim2.new(0,20,0,156),
+	BackgroundColor3=Color3.fromRGB(44,46,60),Text="",AutoButtonColor=false},panel)
+corner(fRow,14)
+mk("TextLabel",{Size=UDim2.new(1,-80,1,0),Position=UDim2.new(0,16,0,0),BackgroundTransparency=1,
+	Font=Enum.Font.GothamBold,TextSize=17,TextXAlignment=Enum.TextXAlignment.Left,
+	TextColor3=Color3.fromRGB(235,238,248),Text="Friends only"},fRow)
+local track=mk("Frame",{Size=UDim2.new(0,54,0,26),Position=UDim2.new(1,-66,0.5,-13),
+	BackgroundColor3=Color3.fromRGB(80,82,96)},fRow)
+corner(track,13)
+local knob=mk("Frame",{Size=UDim2.new(0,20,0,20),Position=UDim2.new(0,3,0.5,-10),
+	BackgroundColor3=Color3.fromRGB(255,255,255)},track)
+corner(knob,10)
+local function refreshFriends()
+	if friendsOnly then
+		tw(track,{BackgroundColor3=Color3.fromRGB(90,200,130)}); tw(knob,{Position=UDim2.new(1,-23,0.5,-10)})
+	else
+		tw(track,{BackgroundColor3=Color3.fromRGB(80,82,96)}); tw(knob,{Position=UDim2.new(0,3,0.5,-10)})
+	end
+end
+fRow.Activated:Connect(function() friendsOnly=not friendsOnly; refreshFriends() end)
+
+local createBtn=mk("TextButton",{Size=UDim2.new(1,-40,0,54),Position=UDim2.new(0,20,1,-124),
+	BackgroundColor3=Color3.fromRGB(84,150,255),Font=Enum.Font.GothamBlack,TextSize=20,
+	TextColor3=Color3.fromRGB(255,255,255),Text="CREATE LOBBY",AutoButtonColor=false},panel)
+corner(createBtn,15); grad(createBtn,Color3.fromRGB(96,180,255),Color3.fromRGB(70,120,235))
+local cancelBtn=mk("TextButton",{Size=UDim2.new(1,-40,0,42),Position=UDim2.new(0,20,1,-58),
+	BackgroundColor3=Color3.fromRGB(52,54,70),Font=Enum.Font.GothamBold,TextSize=16,
+	TextColor3=Color3.fromRGB(205,208,222),Text="Cancel",AutoButtonColor=false},panel)
+corner(cancelBtn,13)
+local function hover(b,base,hi)
+	b.MouseEnter:Connect(function() tw(b,{BackgroundColor3=hi}) end)
+	b.MouseLeave:Connect(function() tw(b,{BackgroundColor3=base}) end)
+end
+hover(createBtn,Color3.fromRGB(84,150,255),Color3.fromRGB(110,190,255))
+hover(cancelBtn,Color3.fromRGB(52,54,70),Color3.fromRGB(68,70,90))
+hover(closeBtn,Color3.fromRGB(60,62,78),Color3.fromRGB(210,80,80))
+
+local function closePanel()
+	tw(uiscale,{Scale=0.85},TweenInfo.new(0.12))
+	task.delay(0.12,function() panel.Visible=false; shadow.Visible=false end)
+end
+closeBtn.Activated:Connect(closePanel)
+cancelBtn.Activated:Connect(closePanel)
+createBtn.Activated:Connect(function()
+	if currentPad then RequestCreate:FireServer(currentPad,selectedSize,friendsOnly) end
+	closePanel()
+end)
+OpenCreateUI.OnClientEvent:Connect(function(padId)
+	if panel.Visible then return end
+	currentPad,selectedSize,friendsOnly=padId,1,false
+	header.Text="Create Lobby "..padId
+	refreshSizeButtons(); refreshFriends()
+	shadow.Visible=true; panel.Visible=true
+	uiscale.Scale=0.85
+	tw(uiscale,{Scale=1},TweenInfo.new(0.28,Enum.EasingStyle.Back,Enum.EasingDirection.Out))
+end)
+
+-- HUD
+local hud=mk("Frame",{Size=UDim2.new(0,260,0,150),Position=UDim2.new(1,-280,1,-170),
+	BackgroundColor3=Color3.fromRGB(32,34,46),Visible=false},gui)
+corner(hud,16); stroke(hud,GOLD,2); grad(hud,Color3.fromRGB(44,47,64),Color3.fromRGB(24,25,34))
+mk("TextLabel",{Size=UDim2.new(1,-24,0,20),Position=UDim2.new(0,14,0,10),BackgroundTransparency=1,
+	Font=Enum.Font.GothamBold,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left,TextColor3=GOLD,Text="YOUR LOBBY"},hud)
+local hudText=mk("TextLabel",{Size=UDim2.new(1,-24,0,62),Position=UDim2.new(0,14,0,32),BackgroundTransparency=1,
+	Font=Enum.Font.GothamMedium,TextSize=16,TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,
+	TextColor3=Color3.fromRGB(235,238,248),Text=""},hud)
+local leaveBtn=mk("TextButton",{Size=UDim2.new(1,-28,0,40),Position=UDim2.new(0,14,1,-50),
+	BackgroundColor3=Color3.fromRGB(224,86,86),Font=Enum.Font.GothamBold,TextSize=17,
+	TextColor3=Color3.fromRGB(255,255,255),Text="Leave Lobby",AutoButtonColor=false},hud)
+corner(leaveBtn,12); hover(leaveBtn,Color3.fromRGB(224,86,86),Color3.fromRGB(245,110,110))
+leaveBtn.Activated:Connect(function() RequestLeave:FireServer() end)
+StateChanged.OnClientEvent:Connect(function(s)
+	if not s.inLobby then hud.Visible=false return end
+	local lock=s.friendsOnly and "Friends only" or "Open"
+	local role=s.isHost and "  (host)" or ""
+	hudText.Text=("Lobby %d%s\n%d / %d  -  %s\n%s"):format(s.padId,role,#s.members,s.size,lock,table.concat(s.members,", "))
+	hud.Visible=true
+end)
+]==]
+
+local SSS=game:GetService("ServerScriptService")
+local SP=game:GetService("StarterPlayer")
+local SPS=SP:FindFirstChildOfClass("StarterPlayerScripts") or Instance.new("StarterPlayerScripts",SP)
+local a=SSS:FindFirstChild("LobbyServer"); if a then a:Destroy() end
+local b=SPS:FindFirstChild("LobbyClient"); if b then b:Destroy() end
+local s=Instance.new("Script"); s.Name="LobbyServer"; s.Source=SERVER_SRC; s.Parent=SSS
+local c=Instance.new("LocalScript"); c.Name="LobbyClient"; c.Source=CLIENT_SRC; c.Parent=SPS
+print("Lobby fixed. Press Play.")
